@@ -75,17 +75,21 @@ class SPD3303X(PowerSupply):
 
     def _send_cmd(self, cmd):
         '''
-        Generic call to send command with error checking
+        Generic call to send command with error checking.
+
+        Write and error check share one lock so another thread's command
+        can't land in between (same reasoning as TestEquipment.write_checked).
         '''
-        self.conn.write(cmd)
-        self.check_error()
+        with self.conn.transaction():
+            self.conn.write(cmd)
+            self.check_error()
 
     def save(self, file_num):
         '''
         Save the current state into non-volatile memory
         '''
         if file_num not in range(1, self.save_file_count + 1):
-            raise self.SPD3303Exception('20', f'Save file must be an integer 1 - {self.save_file_count}')
+            raise self.PowerSupplyException('20', f'Save file must be an integer 1 - {self.save_file_count}')
         else:
             self.conn.write(f"*SAV {file_num}")
 
@@ -94,7 +98,7 @@ class SPD3303X(PowerSupply):
         Recall state that had been saved from nonvolatile memory
         '''
         if file_num not in range(1, self.save_file_count + 1):
-            raise self.SPD3303Exception('20', f'Save file must be an integer 1 - {self.save_file_count}')
+            raise self.PowerSupplyException('20', f'Save file must be an integer 1 - {self.save_file_count}')
         else:
             self.conn.write(f"*RCL {file_num}")
 
@@ -103,7 +107,7 @@ class SPD3303X(PowerSupply):
         Select the channel to be operated on
         '''
         if channel not in range(1, self.channel_count + 1):
-            raise self.SPD3303Exception('21', f'Channel # must be an integer 1 - {self.channel_count}')
+            raise self.PowerSupplyException('21', f'Channel # must be an integer 1 - {self.channel_count}')
         else:
             self.conn.write(f"INSTrument CH{channel}")
 
@@ -204,14 +208,14 @@ class SPD3303X(PowerSupply):
         if mode == 0 or mode == 1 or mode == 2:
             self.conn.write(f"OUTPut:TRACK {mode}")
         else:
-            raise self.SPD3303Exception('22', f'Invalid Operation Mode')
+            raise self.PowerSupplyException('22', f'Invalid Operation Mode')
 
     def turn_on_waveform_display(self, channel):
         '''
         Turn on the Waveform Display function of specified channel
         '''
         if channel not in range(1, self.channel_count + 1):
-            raise self.SPD3303Exception('21', f'Channel # must be an integer 1 - {self.channel_count}')
+            raise self.PowerSupplyException('21', f'Channel # must be an integer 1 - {self.channel_count}')
         else:
             self._send_cmd(f"OUTPut:WAVE CH{channel},ON")
 
@@ -220,7 +224,7 @@ class SPD3303X(PowerSupply):
         Turn on the Waveform Display function of specified channel
         '''
         if channel not in range(1, self.channel_count + 1):
-            raise self.SPD3303Exception('21', f'Channel # must be an integer 1 - {self.channel_count}')
+            raise self.PowerSupplyException('21', f'Channel # must be an integer 1 - {self.channel_count}')
         else:
             self.conn.write(f"OUTPut:WAVE CH{channel},OFF")
 
@@ -229,7 +233,7 @@ class SPD3303X(PowerSupply):
         Set the timing parameters of specified channel, group setting the voltage current and execution time
         '''
         if channel not in range(1, self.channel_count + 1):
-            raise self.SPD3303Exception('21', f'Channel # must be an integer 1 - {self.channel_count}')
+            raise self.PowerSupplyException('21', f'Channel # must be an integer 1 - {self.channel_count}')
         else:
             self.conn.write(f"TIMEr:SET CH{channel},{group},{voltage},{current},{time}")
 
@@ -238,7 +242,7 @@ class SPD3303X(PowerSupply):
         Query for the voltage/current/time parameters of specified group of specific channels
         '''
         if channel not in range(1, self.channel_count + 1):
-            raise self.SPD3303Exception('21', f'Channel # must be an integer 1 - {self.channel_count}')
+            raise self.PowerSupplyException('21', f'Channel # must be an integer 1 - {self.channel_count}')
         else:
             response = self.conn.query(f"TIMEr:SET? CH{channel},{group}")
             resp_arr = response.split(",")
@@ -249,7 +253,7 @@ class SPD3303X(PowerSupply):
         Turn on timer function of specific channel
         '''
         if channel not in range(1, self.channel_count + 1):
-            raise self.SPD3303Exception('21', f'Channel # must be an integer 1 - {self.channel_count}')
+            raise self.PowerSupplyException('21', f'Channel # must be an integer 1 - {self.channel_count}')
         else:
             self.conn.write(f"TIMEr CH{channel},ON")
 
@@ -258,7 +262,7 @@ class SPD3303X(PowerSupply):
         Turn off timer fuction of specific channel
         '''
         if channel not in range(1, self.channel_count + 1):
-            raise self.SPD3303Exception('21', f'Channel # must be an integer 1 - {self.channel_count}')
+            raise self.PowerSupplyException('21', f'Channel # must be an integer 1 - {self.channel_count}')
         else:
             self.conn.write(f"TIMEr CH{channel},OFF")
 
@@ -266,16 +270,28 @@ class SPD3303X(PowerSupply):
     #### etc functions  ##############
     ##################################
     def check_error(self):
-        """Check for an error on the system."""
+        """Check for an error on the system.
+
+        SPD3303X doesn't use the standard SCPI 'code,"message"' error-queue
+        format -- it replies to its own 'check_error' command with
+        '<code>  <message>' (two spaces). Overrides the generic
+        TestEquipment.check_error() for that reason, but still populates
+        self.last_error and raises PowerSupplyException (== InstrumentError)
+        like the base implementation does, so callers can treat every
+        equipment type the same way.
+        """
         cmd = self.registry.get_command(self.model, "command", "check_error")
-        response = self.conn.query(cmd)
-        resp_list = response.split('  ')
+        response = self.conn.query(cmd).strip()
+        code, _, message = response.partition('  ')
+        code = code.strip()
 
-        if resp_list[0] == '0':
-            return False
+        if code == '0':
+            self.last_error = None
+            return None
 
-        resp_list[1] = resp_list[1].rstrip('\n')
-        raise self.PowerSupplyException(resp_list[0], resp_list[1])
+        err = self.PowerSupplyException(code, message.strip())
+        self.last_error = err
+        raise err
 
     def check_status(self):
         """

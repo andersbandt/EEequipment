@@ -22,10 +22,6 @@ class E3631A(PowerSupply):
         super().__init__("E3631A", SerialHandler(address))
         self.channel_count = 3
 
-    def check_error(self):
-        """E3631A does not have a SCPI error queue — not implemented."""
-        return False
-
     # ------------------------------------------------------------------
     # Internal helpers
     # ------------------------------------------------------------------
@@ -39,19 +35,21 @@ class E3631A(PowerSupply):
     # ------------------------------------------------------------------
 
     def set_voltage(self, value, channel=1):
-        # Channel selection and the command that depends on it must not be
-        # split by another thread re-selecting a different channel.
+        # Channel selection, the command that depends on it, and the error
+        # check must not be split by another thread re-selecting a different
+        # channel -- write_checked() only locks around its own write, so the
+        # select has to share its transaction.
         with self.conn.transaction():
             self._select_channel(channel)
             cmd = self.registry.get_command(self.model, "command", "set_voltage")
-            self.conn.write(cmd.format(value=value))
+            self.write_checked(cmd.format(value=value))
         return value
 
     def set_current(self, value, channel=1):
         with self.conn.transaction():
             self._select_channel(channel)
             cmd = self.registry.get_command(self.model, "command", "set_current")
-            self.conn.write(cmd.format(value=value))
+            self.write_checked(cmd.format(value=value))
 
     def get_set_voltage(self, channel=1):
         with self.conn.transaction():
@@ -94,11 +92,11 @@ class E3631A(PowerSupply):
     def output_on(self, channel=1):
         # E3631A OUTP applies to all channels simultaneously
         cmd = self.registry.get_command(self.model, "command", "output_on")
-        self.conn.write(cmd)
+        self.write_checked(cmd)
 
     def output_off(self, channel=1):
         cmd = self.registry.get_command(self.model, "command", "output_off")
-        self.conn.write(cmd)
+        self.write_checked(cmd)
 
     # ------------------------------------------------------------------
     # Status

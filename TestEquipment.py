@@ -403,6 +403,34 @@ class SerialHandler(ConnectionHandler):
 # TEST EQUIPMENT BASE CLASSES
 # ============================================================================
 
+class InstrumentError(Exception):
+    """An error reported by an instrument's error queue/status query.
+
+    Doubles as the data returned by a non-raising check_error() call and as
+    the exception raised by write_checked() -- callers that just want to log
+    or display the fault can use it either way.
+
+    Attributes:
+        code: raw error code as returned by the instrument (str), or None.
+        message: human-readable text. Uses the instrument's own string when
+            it provided one; otherwise looked up from that model's [errors]
+            config.ini section (for older gear that only returns a bare
+            code); otherwise empty.
+        raw: the unparsed response from the error query.
+    """
+
+    def __init__(self, code, message, raw=""):
+        self.code = code
+        self.message = message
+        self.raw = raw
+        super().__init__(str(self))
+
+    def __str__(self):
+        if self.code and self.message:
+            return f"[{self.code}] {self.message}"
+        return self.message or self.raw or "Unknown instrument error"
+
+
 class TestEquipment(ABC):
     """Base class for all test equipment. Hides protocol details."""
 
@@ -410,6 +438,7 @@ class TestEquipment(ABC):
         self.model = model
         self.registry = get_registry()
         self.conn = connection_handler
+        self.last_error = None
 
         # get connection config
         conn_type = self.conn.__class__.__name__.replace('Handler', '').lower()
@@ -473,6 +502,64 @@ class TestEquipment(ABC):
     def query(self, cmd: str):
         return self.conn.query(cmd)
 
+    def check_error(self):
+        """Query the instrument's error queue/status. Returns an InstrumentError,
+        or None if nothing is pending.
+
+        Uses the 'error' command from config.ini, which most SCPI instruments
+        expose as e.g. 'SYSTem:ERRor?' and reply to as '<code>,"<message>"'.
+        For instruments that only return a bare code with no text, add an
+        [errors] section to that model's config.ini mapping code -> message;
+        it's consulted automatically whenever the instrument's own reply has
+        no text of its own.
+
+        Safe to call unconditionally: models with no 'error' command in
+        config.ini (not every instrument has an error queue) just return None
+        rather than raising.
+        """
+        try:
+            cmd = self.registry.get_command(self.model, "command", "error")
+        except ValueError:
+            self.last_error = None
+            return None
+
+        raw = self.conn.query(cmd).strip()
+        if not raw:
+            self.last_error = None
+            return None
+
+        code, _, message = raw.partition(",")
+        code = code.strip()
+        message = message.strip().strip('"')
+
+        if code in ("0", "+0", ""):
+            self.last_error = None
+            return None
+
+        if not message:
+            error_map = self.registry.get_config_section(self.model, "errors")
+            message = error_map.get(code, "")
+
+        err = InstrumentError(code, message, raw)
+        self.last_error = err
+        return err
+
+    def write_checked(self, cmd: str):
+        """Write a command, then check the instrument's error queue and raise
+        InstrumentError if it reports a fault.
+
+        Use this instead of write() for any command whose failure shouldn't
+        be silently swallowed (SET commands in particular -- an instrument
+        that rejects one usually just beeps and does nothing, with no other
+        indication). The write and the error check happen under one lock so
+        another thread's command can't land in between.
+        """
+        with self.conn.transaction():
+            self.conn.write(cmd)
+            err = self.check_error()
+        if err is not None:
+            raise err
+
     def has_capability(self, capability):
         """Check if a capability is declared in the equipment's config.ini [capabilities] section."""
         caps = self.registry.get_config_section(self.model, "capabilities")
@@ -510,16 +597,10 @@ class TestEquipment(ABC):
 class PowerSupply(TestEquipment):
     """Abstract power supply - defines PS-specific interface"""
 
-    class PowerSupplyException(Exception):
-        """Exception raised when a call returns an error message"""
-
-        def __init__(self, code, message):
-            self.code = code
-            self.message = message
-            super().__init__(self.message)
-
-        def __str__(self):
-            return f'Error Code: {self.code} -> {self.message}'
+    # Kept as an alias so existing subclasses/callers that reference
+    # PowerSupply.PowerSupplyException (or self.PowerSupplyException) keep
+    # working; check_error()/write_checked() both deal in InstrumentError.
+    PowerSupplyException = InstrumentError
 
     def __init__(self, model: str, connection_handler: ConnectionHandler):
         self.channel_count = 0
@@ -542,7 +623,7 @@ class PowerSupply(TestEquipment):
         """Set the voltage value for the selected channel with calibration"""
         cmd = self.registry.get_command(self.model, "command", "set_voltage")
         cmd = cmd.format(channel=channel, value=value)
-        self.conn.write(cmd)
+        self.write_checked(cmd)
         return value
 
     def set_current(self, value, channel=1):
@@ -551,7 +632,7 @@ class PowerSupply(TestEquipment):
 
         cmd = self.registry.get_command(self.model, "command", "set_current")
         cmd = cmd.format(channel=channel, value=value)
-        self.conn.write(cmd)
+        self.write_checked(cmd)
 
     def get_set_voltage(self, channel=1):
         """Get the set voltage value of the channel"""
@@ -628,7 +709,7 @@ class PowerSupply(TestEquipment):
 
         cmd = self.registry.get_command(self.model, "command", "output_on")
         cmd = cmd.format(channel=channel)
-        self.conn.write(cmd)
+        self.write_checked(cmd)
 
     def output_off(self, channel=1):
         """Turn off the channel output"""
@@ -636,12 +717,7 @@ class PowerSupply(TestEquipment):
 
         cmd = self.registry.get_command(self.model, "command", "output_off")
         cmd = cmd.format(channel=channel)
-        self.conn.write(cmd)
-
-    @abstractmethod
-    def check_error(self):
-        """Check for instrument errors. Implementation is model-specific."""
-        pass
+        self.write_checked(cmd)
 
     @abstractmethod
     def check_status(self):
@@ -834,7 +910,14 @@ class Oscilloscope(TestEquipment):
         return self.registry.format_command(self.model, "command", cmd_name, **kwargs)
 
     def _send_cmd(self, cmd):
-        """Write a command and check for errors."""
+        """Write a command and check for errors.
+
+        Deliberately non-raising here (unlike PowerSupply.write_checked) --
+        scope tabs call this from many unguarded sites and a stray SCPI
+        error shouldn't abort whatever the button handler was doing. The
+        result is still recorded on self.last_error for anything that wants
+        to surface it (see TestEquipment.check_error).
+        """
         self.conn.write(cmd)
         self.check_error()
 
@@ -851,14 +934,6 @@ class Oscilloscope(TestEquipment):
             raise ValueError(f"Channel must be an integer 1-{self.channel_count}, got {channel}")
 
     # --- System ---
-    def check_error(self):
-        """Query the error queue. Returns error string or None if no error."""
-        cmd = self.registry.get_command(self.model, "command", "error")
-        response = self.conn.query(cmd)
-        if response.startswith("+0,") or response.startswith("0,"):
-            return None
-        return response
-
     def reset(self):
         self.conn.write(self._cmd("reset"))
 
