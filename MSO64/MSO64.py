@@ -2,11 +2,17 @@
 
 import logging
 import struct
+import time
 
 from EEequipment.TestEquipment import Oscilloscope
 from EEequipment.TestEquipment import PyVISAHandler
 
 logger = logging.getLogger(__name__)
+
+
+class ScreenshotError(OSError):
+    """A screenshot transfer failed. An OSError so every existing caller
+    (capture, the tab's Screenshot button) already reports it."""
 
 
 class MSO64(Oscilloscope):
@@ -62,6 +68,67 @@ class MSO64(Oscilloscope):
         self.channel_count = 4
         # Slot index of the scratch measurement object, allocated on first use.
         self._scratch_slot = None
+        if self.conn.status:
+            self._configure_session()
+
+    # How long to let SAVe:IMAGe finish when *OPC? can't be used (see
+    # get_screenshot). A 6 Series save normally takes well under a second.
+    SCREENSHOT_SAVE_WAIT_S = 3.0
+
+    def _configure_session(self):
+        """Make replies machine-readable regardless of how the scope was left.
+
+        With HEADer ON, Tek echoes the command in front of every reply
+        (":MEASUREMENT:MEAS1:RESULTS:CURRENTACQ:MEAN 1.2E-3"), which breaks
+        every float() and every "== '1'" check in this driver and the GUI.
+        """
+        try:
+            self.conn.write(self._cmd("header_off"))
+            self.conn.write(self._cmd("verbose_on"))
+        except Exception as e:
+            logger.warning(f"MSO64: could not set HEADer OFF / VERBose ON: {e}")
+
+    def is_busy(self):
+        """True while an OPC-generating operation is pending.
+
+        In practice that means a Single acquisition still waiting for its
+        trigger. *OPC? does not answer until it finishes, so any *OPC? sent
+        then just times out.
+        """
+        try:
+            return self.conn.query(self._cmd("busy")).strip() == "1"
+        except Exception as e:
+            logger.debug(f"MSO64: BUSY? failed, assuming not busy: {e}")
+            return False
+
+    def _wait_opc(self):
+        """*OPC?, unless it would block behind a pending acquisition.
+
+        Returns True if it waited, False if it skipped because the scope is
+        busy.
+        """
+        if self.is_busy():
+            logger.debug("MSO64: scope busy (pending acquisition); skipping *OPC?")
+            return False
+        self.conn.query(self._cmd("opc"))
+        return True
+
+    def read_events(self):
+        """Drain the scope's event queue and return its messages as text.
+
+        Tek doesn't push errors anywhere; a rejected command or a bad file path
+        just sits in this queue. "" means nothing to report.
+        """
+        try:
+            self.conn.query(self._cmd("esr"))
+            raw = self.conn.query(self._cmd("all_events")).strip()
+        except Exception as e:
+            return f"(could not read event queue: {e})"
+        # Code 0 = "No events to report"; codes 1/2 are the same with a
+        # "pending *ESR?" note.
+        if not raw or raw.split(",", 1)[0].strip() in ("0", "1", "2"):
+            return ""
+        return raw
 
     def read_value(self):
         return self.test_conn()
@@ -178,7 +245,9 @@ class MSO64(Oscilloscope):
             self.conn.write(self._cmd("meas_source", slot=slot, channel=channel))
             if channel2 is not None:
                 self.conn.write(self._cmd("meas_source2", slot=slot, channel=channel2))
-            self.conn.query(self._cmd("opc"))
+            # Let the reconfiguration land before reading. Skipped if a Single
+            # acquisition is pending -- *OPC? would sit until the trigger.
+            self._wait_opc()
             raw = self.conn.query(self._cmd("meas_result", slot=slot))
 
         try:
@@ -317,17 +386,33 @@ class MSO64(Oscilloscope):
     # Screenshot -- save to the scope's disk, read it back, then clean up
     # =========================================================================
     def get_screenshot(self):
-        """Return the current display as PNG bytes on the host."""
+        """Return the current display as PNG bytes on the host.
+
+        On failure, raises with the scope's own event-queue message appended
+        (e.g. a bad path), since a bare VISA timeout says nothing about why.
+        """
         scope_path = self.registry.get_command(self.model, "command", "screenshot_path")
 
         with self.conn.transaction():
-            self.conn.write(self._cmd("save_image", filename=scope_path))
-            # The save is asynchronous; without waiting, READFile can hit a
-            # file that is not there yet or is still being written.
-            self.conn.query(self._cmd("opc"))
-            # FILESystem:READFile returns the file's raw bytes with no IEEE
-            # block header, so this is used as-is.
-            data = self.conn.query_raw(self._cmd("file_read", filename=scope_path))
+            step = "SAVe:IMAGe"
+            try:
+                self.conn.write(self._cmd("save_image", filename=scope_path))
+                # The save is asynchronous; without waiting, READFile can hit a
+                # file that is not there yet or is still being written. If a
+                # Single acquisition is pending, *OPC? would wait for the
+                # trigger instead, so fall back to a fixed wait.
+                step = "*OPC? after SAVe:IMAGe"
+                if not self._wait_opc():
+                    time.sleep(self.SCREENSHOT_SAVE_WAIT_S)
+                # FILESystem:READFile returns the file's raw bytes with no IEEE
+                # block header, so this is used as-is.
+                step = "FILESystem:READFile"
+                data = self.conn.query_raw(self._cmd("file_read", filename=scope_path))
+            except Exception as e:
+                self.recover()
+                events = self.read_events()
+                detail = f"; scope reports: {events}" if events else ""
+                raise ScreenshotError(f"screenshot failed at {step}: {e}{detail}") from e
             try:
                 self.conn.write(self._cmd("file_delete", filename=scope_path))
             except Exception as e:
