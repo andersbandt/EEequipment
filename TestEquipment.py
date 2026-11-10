@@ -208,6 +208,16 @@ class ConnectionHandler(ABC):
             self.write(cmd)
             return self.read_raw()
 
+    def query_bytes(self, cmd: str, count: int) -> bytes:
+        """Write a command and read exactly `count` bytes of binary reply.
+
+        For replies with a known length but no end marker (Tek's
+        FILESystem:READFile): read_raw() waits for an end-of-message flag the
+        instrument may never send. Handlers that can read a fixed count
+        override this; the fallback is read_raw().
+        """
+        return self.query_raw(cmd)
+
 
 class PyVISAHandler(ConnectionHandler):
     """Handles PyVISA protocol"""
@@ -305,6 +315,19 @@ class PyVISAHandler(ConnectionHandler):
             self.inst.read_termination = None
             try:
                 return self.inst.read_raw()
+            finally:
+                self.inst.read_termination = saved
+
+    def query_bytes(self, cmd: str, count: int) -> bytes:
+        if not self.status:
+            raise RuntimeError("Not connected")
+        with self.io_lock:
+            saved = self.inst.read_termination
+            self.inst.read_termination = None
+            try:
+                self.inst.write(cmd)
+                # Returns once `count` bytes arrive -- no end flag needed.
+                return self.inst.read_bytes(count)
             finally:
                 self.inst.read_termination = saved
 

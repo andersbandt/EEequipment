@@ -1,6 +1,7 @@
 """Driver for the Tektronix MSO64 (6 Series MSO)."""
 
 import logging
+import re
 import struct
 import time
 
@@ -10,9 +11,25 @@ from EEequipment.TestEquipment import PyVISAHandler
 logger = logging.getLogger(__name__)
 
 
+class _NoListing(Exception):
+    """FILESystem:LDIR? isn't usable on this scope."""
+
+
 class ScreenshotError(OSError):
     """A screenshot transfer failed. An OSError so every existing caller
     (capture, the tab's Screenshot button) already reports it."""
+
+
+def parse_ldir_size(listing, name):
+    """File size from a FILESystem:LDIR? reply, or None if `name` isn't in it.
+
+    Entries look like  "Temp.png;FILE;123456;2026-11-09;10:15:02"  (quotes
+    and the date format vary by firmware). Names match case-insensitively,
+    as the scope's filesystem does.
+    """
+    m = re.search(r'(?:^|[",])\s*' + re.escape(name) + r'\s*;\s*FILE\s*;\s*(\d+)',
+                  listing or "", re.IGNORECASE)
+    return int(m.group(1)) if m else None
 
 
 class MSO64(Oscilloscope):
@@ -71,9 +88,10 @@ class MSO64(Oscilloscope):
         if self.conn.status:
             self._configure_session()
 
-    # How long to let SAVe:IMAGe finish when *OPC? can't be used (see
-    # get_screenshot). A 6 Series save normally takes well under a second.
-    SCREENSHOT_SAVE_WAIT_S = 3.0
+    # How long get_screenshot waits for the PNG to appear on the scope's disk
+    # at a stable size. A 6 Series save normally takes well under a second.
+    SCREENSHOT_SAVE_TIMEOUT_S = 15.0
+    SCREENSHOT_POLL_S = 0.25
 
     def _configure_session(self):
         """Make replies machine-readable regardless of how the scope was left.
@@ -385,6 +403,56 @@ class MSO64(Oscilloscope):
     # =========================================================================
     # Screenshot -- save to the scope's disk, read it back, then clean up
     # =========================================================================
+    def file_size(self, path):
+        """Size in bytes of a file on the scope's disk, or None if not listed.
+
+        LDIR? only lists the current directory, so this briefly switches to
+        the file's folder and switches back.
+        """
+        folder, _, name = path.replace("\\", "/").rpartition("/")
+        folder = (folder or ".") + "/"          # "C:" -> "C:/"
+        with self.conn.transaction():
+            original = self.conn.query(self._cmd("cwd_get")).strip().strip('"')
+            self.conn.write(self._cmd("cwd_set", folder=folder))
+            try:
+                listing = self.conn.query(self._cmd("file_list"))
+            finally:
+                if original:
+                    self.conn.write(self._cmd("cwd_set", folder=original))
+        return parse_ldir_size(listing, name)
+
+    def _try_file_size(self, path):
+        """file_size(), or None if this firmware can't list files."""
+        try:
+            return self.file_size(path)
+        except Exception as e:
+            logger.debug(f"MSO64: LDIR? failed, can't size {path}: {e}")
+            self.recover()
+            raise _NoListing() from e
+
+    def _wait_for_file(self, path):
+        """Poll until the file is listed at the same nonzero size twice.
+
+        Returns the size, or None if the scope can't list files (the caller
+        then falls back to an unsized read). Raises TimeoutError if listing
+        works but the file never settles.
+        """
+        deadline = time.monotonic() + self.SCREENSHOT_SAVE_TIMEOUT_S
+        last = None
+        while True:
+            try:
+                size = self._try_file_size(path)
+            except _NoListing:
+                return None
+            if size and size == last:
+                return size
+            last = size
+            if time.monotonic() >= deadline:
+                raise TimeoutError(
+                    f"{path} never appeared on the scope at a stable size "
+                    f"(last seen: {last if last is not None else 'not listed'})")
+            time.sleep(self.SCREENSHOT_POLL_S)
+
     def get_screenshot(self):
         """Return the current display as PNG bytes on the host.
 
@@ -392,22 +460,41 @@ class MSO64(Oscilloscope):
         (e.g. a bad path), since a bare VISA timeout says nothing about why.
         """
         scope_path = self.registry.get_command(self.model, "command", "screenshot_path")
+        read_cmd = self._cmd("file_read", filename=scope_path)
 
         with self.conn.transaction():
-            step = "SAVe:IMAGe"
+            step = "removing an old copy"
             try:
+                # A leftover file from an earlier failed run would look like
+                # a finished save before the new one starts writing.
+                try:
+                    if self._try_file_size(scope_path) is not None:
+                        self.conn.write(self._cmd("file_delete", filename=scope_path))
+                except _NoListing:
+                    pass
+                step = "SAVe:IMAGe"
                 self.conn.write(self._cmd("save_image", filename=scope_path))
-                # The save is asynchronous; without waiting, READFile can hit a
-                # file that is not there yet or is still being written. If a
-                # Single acquisition is pending, *OPC? would wait for the
-                # trigger instead, so fall back to a fixed wait.
+                # The save is asynchronous; READFile on a file that is still
+                # being written times out. *OPC? covers it unless a Single
+                # acquisition is pending (then *OPC? waits for the trigger).
                 step = "*OPC? after SAVe:IMAGe"
-                if not self._wait_opc():
-                    time.sleep(self.SCREENSHOT_SAVE_WAIT_S)
-                # FILESystem:READFile returns the file's raw bytes with no IEEE
-                # block header, so this is used as-is.
+                self._wait_opc()
+                # Either way, confirm the file is there at its final size.
+                step = "waiting for the file (FILESystem:LDIR?)"
+                size = self._wait_for_file(scope_path)
+                # READFile sends the raw file with no IEEE header and, on some
+                # firmware, no end-of-message flag -- a plain read then waits
+                # out the timeout even though every byte arrived. Reading the
+                # exact size avoids depending on that flag.
                 step = "FILESystem:READFile"
-                data = self.conn.query_raw(self._cmd("file_read", filename=scope_path))
+                if size:
+                    data = self.conn.query_bytes(read_cmd, size)
+                    # Drop anything trailing (e.g. a terminator) so it can't
+                    # become the answer to the next query.
+                    self.recover()
+                else:
+                    logger.debug("MSO64: file size unknown, reading until end flag")
+                    data = self.conn.query_raw(read_cmd)
             except Exception as e:
                 self.recover()
                 events = self.read_events()
